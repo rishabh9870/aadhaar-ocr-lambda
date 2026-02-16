@@ -1,35 +1,77 @@
 import json, os, re, uuid, base64
-from openai import AzureOpenAI, OpenAI
-from pdf2image import convert_from_path
 
-from utils.detect_document_text import detect_document_text
-from utils.identify_pdf import split_pdf_and_identify
-from utils.label_image import label_image
-from utils.upload import upload_file_from_event
-from utils.upload import *
-
-# ENV
-gpt_provider = os.getenv("GPT_PROVIDER")
-
-if gpt_provider == "openai":
-    client = OpenAI(api_key=os.getenv("OPENAI_KEY"))
-    model_name = os.getenv("OPENAI_MODEL_NAME")
-elif gpt_provider == "azure":
-    client = AzureOpenAI(
-        api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        api_version="2025-01-01-preview",
-        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT")
-    )
-    model_name = os.getenv("AZURE_MODEL_NAME")
-
+# 🔥 FIX 1: Load Document AI vars FIRST
 project_id = os.getenv("PROJECT_ID")
 location = os.getenv("LOCATION")
 processor_id = os.getenv("PROCESSOR_ID")
+
+# 🔥 FIX 2: Load GPT vars with defaults
+gpt_provider = os.getenv("GPT_PROVIDER", "azure")  # Default to azure
+openai_key = os.getenv("OPENAI_KEY")
+azure_key = os.getenv("AZURE_OPENAI_API_KEY")
+azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
+
+from openai import AzureOpenAI, OpenAI
+from pdf2image import convert_from_path
+
+# 🔥 FIX 3: Create GPT client with fallback
+if gpt_provider == "openai" and openai_key:
+    client = OpenAI(api_key=openai_key)
+    model_name = os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+elif gpt_provider == "azure" and azure_key and azure_endpoint:
+    client = AzureOpenAI(
+        api_key=azure_key,
+        api_version="2025-01-01-preview",
+        azure_endpoint=azure_endpoint
+    )
+    model_name = os.getenv("AZURE_OPENAI_MODEL_NAME", "gpt-4o-mini")
+else:
+    print(f"[ERROR] Invalid GPT config: provider={gpt_provider}, azure_key={bool(azure_key)}, endpoint={bool(azure_endpoint)}")
+    raise ValueError("GPT client initialization failed")
+
+print(f"[INFO] GPT client ready: {gpt_provider}/{model_name}")
+
+# Now import utils (they use global project_id/location/processor_id)
+from utils.detect_document_text import detect_document_text
+from utils.identify_pdf import split_pdf_and_identify
+from utils.label_image import label_image
 
 # ---- all your helper functions remain SAME ----
 # isAadhaarcard, preprocess, extract_name_from_text, etc
 # aadhaar_regex, identify_file, pick_english_or_original, is_masked_address
 # (keep exactly as you sent, no change)
+
+def success(data, pages):
+    response_data = {
+        "status": 200,
+        "statusMessage": "Success",
+        "totalPages": pages,
+        "message": "Aadhaar processed successfully.",
+        "detectedDetails": data
+    }
+    return {
+        "statusCode": 200,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*"
+        },
+        "body": json.dumps(response_data)
+    }
+
+def resp(code, status, msg):
+    response_data = {
+        "status": code,
+        "statusMessage": status,
+        "message": msg
+    }
+    return {
+        "statusCode": code,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*"
+        },
+        "body": json.dumps(response_data)
+    }
 
 def isAadhaarcard(text):
     aadhar_keywords = ["www.uidai.gov.in", "uidai", "aadhaar", "unique identification", "government of india", "भारत सरकार", "help@uidai", "आधार", "मेरी पहचान", "भारतीय विशिष्ट", "मेरा आधार", "आम आदमी का अधिकार", "vid", "આધાર", "ಆಧಾರ್", "ஆதார்", "ఆధార్", "ആധാർ", "ਆਧਾਰ"]
@@ -309,81 +351,79 @@ def identify_file(error_or_file_path):
 # ---------------- LAMBDA ENTRY ----------------
 
 def handle_aadhaar(event):
-    # ✅ LAMBDA VERSION - NO upload_file_from_event
-    if "file_path" in event:
-        file_path = event["file_path"]
-    else:
-        # Lambda doesn't need this - file_path comes from lambda_handler
-        raise ValueError("file_path required for Lambda")
+    """Lambda entry point - expects {"file_path": "/tmp/xxx.jpg"}"""
     
-    # REST OF YOUR CODE REMAINS EXACTLY SAME
+    # Extract file_path with validation
+    if "file_path" not in event:
+        return resp(400, "Bad request", "file_path required")
+    
+    file_path = event["file_path"]
+    
+    # 🔍 DEBUG - Add these lines temporarily
+    print(f"[DEBUG] handle_aadhaar received file_path: '{file_path}'")
+    print(f"[DEBUG] File exists: {os.path.exists(file_path)}")
+    print(f"[DEBUG] File size: {os.path.getsize(file_path) if os.path.exists(file_path) else 0}")
+    
+    if not os.path.exists(file_path):
+        return resp(400, "Bad request", f"File not found: {file_path}")
+    
+    # Identify file type
     detected_files = identify_file(file_path)
+    print("Detected Files====>>>", detected_files)
     if detected_files == "PageLimitError":
-        os.remove(file_path)
+        try: os.remove(file_path)
+        except: pass
         return resp(400, "Bad request", "Page limit exceed. Only 2 pages allowed.")
 
     labels = detected_files.get("detectedFiles", [])
     if "Aadhaar card" not in labels:
-        os.remove(file_path)
+        try: os.remove(file_path)
+        except: pass
         return resp(400, "Bad request", "Uploaded file is not an Aadhaar card")
 
-    # YOUR EXISTING OCR LOGIC (UNCHANGED)
+    # OCR Processing
     try:
         if file_path.lower().endswith((".jpg", ".jpeg", ".png")):
             mime = "image/jpeg" if file_path.lower().endswith(("jpg","jpeg")) else "image/png"
+            print(f"[DEBUG] DocumentAI: project={project_id}, loc={location}, proc={processor_id}")
+            if not all([project_id, location, processor_id]):
+                try: os.remove(file_path)
+                except: pass
+                return resp(400, "Config Error", f"Missing DocumentAI env: {project_id=}, {location=}, {processor_id=}")
+
             extracted_text = detect_document_text(project_id, location, processor_id, file_path, mime)
+            print("Extracted Text====>>>", extracted_text)
             if not isAadhaarcard(extracted_text):
-                os.remove(file_path)
-                return resp(400,"Bad request","Not Aadhaar")
+                try: os.remove(file_path)
+                except: pass
+                return resp(400, "Bad request", "Not Aadhaar")
 
             data = aadhaar_regex(extracted_text)
-            os.remove(file_path)
-            return success(data,1)
+            try: os.remove(file_path)
+            except: pass
+            return success(data, 1)
 
         if file_path.lower().endswith(".pdf"):
-            # FIX pdf2image memory issue for Lambda
             images = convert_from_path(file_path, dpi=200, fmt='jpeg', first_page=1, last_page=2)
             if len(images) > 2:
-                os.remove(file_path)
-                return resp(413,"Too Large","Max 2 pages allowed")
+                try: os.remove(file_path)
+                except: pass
+                return resp(413, "Too Large", "Max 2 pages allowed")
 
-            results=[]
+            results = []
             for img in images:
                 tmp = f"/tmp/{uuid.uuid4()}.jpg"
                 img.save(tmp)
                 text = detect_document_text(project_id, location, processor_id, tmp, "image/jpeg")
-                os.remove(tmp)
+                try: os.remove(tmp)
+                except: pass
                 results.append(aadhaar_regex(text))
 
-            os.remove(file_path)
-            return success(results,len(results))
+            try: os.remove(file_path)
+            except: pass
+            return success(results, len(results))
 
     except Exception as e:
         try: os.remove(file_path)
         except: pass
-        return resp(500,"Error",str(e))
-
-
-
-def resp(code,status,msg):
-    return {
-        "statusCode": code,
-        "headers":{"Content-Type":"application/json"},
-        "body": json.dumps({
-            "status":code,
-            "statusMessage":status,
-            "message":msg
-        })
-    }
-
-def success(data,pages):
-    return {
-        "statusCode":200,
-        "headers":{"Content-Type":"application/json"},
-        "body": json.dumps({
-            "status":200,
-            "statusMessage":"Success",
-            "totalPages":pages,
-            "detectedDetails":data
-        })
-    }
+        return resp(500, "Error", str(e))
